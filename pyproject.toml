@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zisha-kiln-align"
+version = "0.1.0"
+description = "Deterministic micro-batch sharded reduction and shrinkage model alignment for Yixing Zisha kiln firing telemetry"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+zisha-kiln-align = "zisha_kiln_align.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,12 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18570:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      ZISHA_DB_PATH: /tmp/zisha_kiln_ledger.sqlite3
+    restart: unless-stopped
