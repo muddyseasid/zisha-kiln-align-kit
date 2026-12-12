@@ -32,13 +32,18 @@ PYTHONPATH=src python3 -m zisha_kiln_align bench --items 600 --batches 20
 # Execute six-mode numerical parity and fault-replay audit
 PYTHONPATH=src python3 -m zisha_kiln_align fault-replay
 
+# Inspect the system-driven rule-switch verdict (add --execute to cut over)
+PYTHONPATH=src python3 -m zisha_kiln_align rule-switch --target kiln-rule-v2
+# Demonstrate deferral when a temperature-critical kiln car is still in flight
+PYTHONPATH=src python3 -m zisha_kiln_align rule-switch --target kiln-rule-v2 --critical-temp 1221.0
+
 # Start the local HTTP API server
 PYTHONPATH=src python3 -m zisha_kiln_align serve --host 127.0.0.1 --port 8000
 ```
 
 ## Architecture and Modules
 
-The package `src/zisha_kiln_align/` is structured as seven physically isolated subpackages arranged in a strict acyclic dependency graph, plus top-level pipeline, HTTP, and CLI entrypoints:
+The package `src/zisha_kiln_align/` is structured as eight physically isolated subpackages arranged in a strict acyclic dependency graph, plus top-level pipeline, HTTP, and CLI entrypoints:
 
 | Subpackage | Responsibility |
 | --- | --- |
@@ -47,7 +52,8 @@ The package `src/zisha_kiln_align/` is structured as seven physically isolated s
 | `saggar_shard_fold` | Balanced pairwise high-precision `Decimal(prec=34)` binary-tree reduction over sorted canonical keys and exact late-car retraction deltas. |
 | `firing_grad_step` | Micro-batch linear-shrinkage gradient staging, unified step reduction, L2 norm clipping, thermal-decay learning rate schedule, generation fencing, and atomic staged-gradient discard on rollback. |
 | `warp_drift_gate` | Cross-batch warp residual evaluation, overflow-safe shifted exponent shard weighting, outlier kiln-car quarantine, and version-fenced gate policies. |
-| `kiln_ckpt_ledger` | SQLite WAL checkpoint ledger (`kiln_generations`, `firing_commits`, `retracted_cars`) with `BEGIN IMMEDIATE` optimistic generation concurrency, idempotent batch replay/conflict checks, retraction, and rollback. |
+| `kiln_ckpt_ledger` | SQLite WAL checkpoint ledger (`kiln_generations`, `firing_commits`, `retracted_cars`) with `BEGIN IMMEDIATE` optimistic generation, epoch, and rule-version concurrency fences, idempotent batch replay/conflict checks, retraction, rollback, and rule cutover anchoring. |
+| `rule_switch_arbiter` | Versioned `RuleProfile` registry (v1/v2 calibration and gate parameters) and the system-driven switch arbiter that defers cutovers while in-flight or temperature-critical kiln cars are unresolved and explains every verdict. |
 | `firing_parity_probe` | Six-mode parity verifier (single, micro, full, shuffled, sharded, padded), fault-replay harness, and `tracemalloc` benchmark probe. |
 
 Detailed design notes and contracts are documented in `docs/DESIGN.md` and `docs/SPEC.md`.
@@ -58,9 +64,11 @@ Start the HTTP service with `python3 -m zisha_kiln_align serve --host 127.0.0.1 
 
 - `GET /healthz`: Liveness probe returning service identity and active ledger generation.
 - `GET /routes`: Lists registered HTTP methods and endpoint paths.
-- `POST /api/v1/kiln-batches`: Submits a kiln firing telemetry batch with `batch_key`, `expected_generation`, `cycle_cutoff_ts`, and `samples`. Returns `200` on commit or idempotent replay, `409` on generation or payload conflict.
-- `GET /api/v1/ledger/state`: Returns active ledger generation, epoch, rule version, model weights, scaler snapshot, and recent commit history.
-- `POST /api/v1/ledger/rollback`: Rolls back the ledger to `target_generation` while atomically resetting downstream scaler, gradient, and drift-gate state.
+- `POST /api/v1/kiln-batches`: Submits a kiln firing telemetry batch with `batch_key`, `expected_generation`, `cycle_cutoff_ts`, and `samples`. The whole cycle is pinned to the ledger head `(generation, epoch, rule_version)`; quality control and weight bookkeeping therefore always run one rule. Returns `200` on commit or idempotent replay, `409` on generation, epoch, or rule-version conflict.
+- `GET /api/v1/ledger/state`: Returns active ledger generation, epoch, rule version, registered rule versions, in-flight cycles, model weights, scaler snapshot, and recent commit history.
+- `POST /api/v1/ledger/rollback`: Rolls back the ledger to `target_generation` while atomically resetting downstream scaler, gradient, and drift-gate state and bump the epoch so any in-flight result computed beforehand is fenced out.
+- `POST /api/v1/rules/switch/evaluate`: Returns the system arbiter verdict (`switch_now` / `defer` / `reject`) for a `target_rule_version` without mutating the ledger, including a machine `reason_code` and a human-readable reason.
+- `POST /api/v1/rules/switch`: Executes a system-decided rule cutover reusing the rollback write path. A deferred or rejected verdict returns `409`; an approved cutover anchors the head to the target rule, fences newer commits, and echoes the decision reason in the receipt.
 - `POST /api/v1/parity/check`: Runs the six-mode numerical parity check against supplied or synthetic kiln car samples.
 
 ## Configuration and Phase-2 Roadmap

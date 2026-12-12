@@ -62,7 +62,9 @@ class FaultReplayReport:
     idempotent_replay_ok: bool
     conflict_rejected: bool
     quarantine_triggered: bool
-    all_passed: bool
+    epoch_fence_blocked_in_flight: bool = False
+    rule_switch_arbitrated: bool = False
+    all_passed: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Serialize fault-replay verification report."""
@@ -74,6 +76,8 @@ class FaultReplayReport:
             "idempotent_replay_ok": self.idempotent_replay_ok,
             "conflict_rejected": self.conflict_rejected,
             "quarantine_triggered": self.quarantine_triggered,
+            "epoch_fence_blocked_in_flight": self.epoch_fence_blocked_in_flight,
+            "rule_switch_arbitrated": self.rule_switch_arbitrated,
             "all_passed": self.all_passed,
         }
 

@@ -75,6 +75,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("ZISHA_DB_PATH", ":memory:"),
         help="SQLite ledger path (default: $ZISHA_DB_PATH or :memory:)",
     )
+
+    switch_p = sub.add_parser(
+        "rule-switch",
+        help="Run the system-driven rule-version switch arbitration and optional cutover",
+    )
+    switch_p.add_argument(
+        "--target",
+        default="kiln-rule-v2",
+        help="Target rule version (default: kiln-rule-v2)",
+    )
+    switch_p.add_argument(
+        "--critical-temp",
+        type=float,
+        default=None,
+        help="Inject an in-flight cycle with this peak temperature (C) to demo deferral",
+    )
+    switch_p.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute the cutover when the arbiter returns switch_now instead of only evaluating",
+    )
     return parser
 
 
@@ -135,6 +156,49 @@ def run_fault_replay_command(db_path: str = ":memory:") -> tuple[int, dict[str, 
     return (0 if report.all_passed else 1), report.to_dict()
 
 
+def run_rule_switch_command(
+    target: str = "kiln-rule-v2",
+    critical_temp: float | None = None,
+    execute: bool = False,
+) -> dict[str, object]:
+    """Demonstrate system-driven rule switch arbitration, including critical-car deferral."""
+    from decimal import Decimal
+
+    from .rule_switch_arbiter import InFlightCycle
+
+    pipeline = ZishaKilnPipeline(db_path=":memory:")
+    try:
+        if critical_temp is not None:
+            # Inject an in-flight cycle so the arbiter can demonstrate why a fast
+            # switch near the temperature-critical window must be deferred.
+            pipeline._in_flight["demo-critical-cycle"] = InFlightCycle(  # noqa: SLF001
+                batch_key="demo-critical-cycle",
+                rule_version=pipeline.get_ledger_state()["rule_version"],
+                generation=0,
+                epoch=1,
+                peak_temps_c=(Decimal(str(critical_temp)),),
+            )
+        decision = pipeline.evaluate_rule_switch(target)
+        output: dict[str, object] = {"decision": decision.to_dict()}
+        if execute and decision.action == "switch_now":
+            head = pipeline.get_ledger_state()
+            record = pipeline.switch_rule_version(
+                target_rule_version=target,
+                expected_generation=int(head["active_generation"]),
+            )
+            output["cutover"] = {
+                "from_generation": record.from_generation,
+                "to_generation": record.to_generation,
+                "from_rule_version": record.from_rule_version,
+                "to_rule_version": record.to_rule_version,
+                "epoch": record.epoch,
+                "fenced_commits": record.fenced_commits,
+            }
+        return output
+    finally:
+        pipeline.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint dispatching demo, bench, fault-replay, and serve commands."""
     parser = build_parser()
@@ -154,6 +218,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         code, output = run_fault_replay_command(db_path=args.db)
         print(json.dumps(output, indent=2, sort_keys=True))
         return code
+
+    if args.command == "rule-switch":
+        output = run_rule_switch_command(
+            target=args.target,
+            critical_temp=args.critical_temp,
+            execute=args.execute,
+        )
+        print(json.dumps(output, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
 
     if args.command == "serve":
         pipeline = ZishaKilnPipeline(db_path=args.db)

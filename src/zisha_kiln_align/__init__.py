@@ -7,10 +7,15 @@ from .http_api import KilnHttpApp, build_http_server
 from .kiln_car_intake import KilnCarIntakeService
 from .kiln_ckpt_ledger import KilnCkptLedgerService
 from .pipeline import CycleExecutionResult, ZishaKilnPipeline, load_default_config
+from .rule_switch_arbiter import (
+    RuleProfile,
+    RuleSwitchArbiter,
+    RuleSwitchDecision,
+)
 from .saggar_shard_fold import SaggarShardFoldService
 from .warp_drift_gate import WarpDriftGateService
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ClayShrinkScaleService",
@@ -20,6 +25,9 @@ __all__ = [
     "KilnCarIntakeService",
     "KilnCkptLedgerService",
     "KilnHttpApp",
+    "RuleProfile",
+    "RuleSwitchArbiter",
+    "RuleSwitchDecision",
     "SaggarShardFoldService",
     "WarpDriftGateService",
     "ZishaKilnPipeline",

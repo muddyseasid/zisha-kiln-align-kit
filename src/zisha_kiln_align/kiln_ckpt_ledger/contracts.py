@@ -10,6 +10,14 @@ class OptimisticGenerationConflictError(RuntimeError):
     """Raised when a commit or rollback observes a stale expected generation."""
 
 
+class EpochFenceError(RuntimeError):
+    """Raised when an in-flight commit carries an epoch superseded by rollback/cutover."""
+
+
+class RuleVersionFenceError(RuntimeError):
+    """Raised when a commit's rule version diverges from the ledger head rule version."""
+
+
 class IdempotencyPayloadConflictError(RuntimeError):
     """Raised when a reused batch_key carries a conflicting payload hash."""
 
@@ -54,6 +62,7 @@ class CommitReceipt:
     payload_hash: str
     status: str
     sample_count: int
+    rule_version: str = "kiln-rule-v1"
 
 
 @dataclass(frozen=True)

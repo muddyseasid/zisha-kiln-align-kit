@@ -9,11 +9,14 @@ from typing import Any, Callable
 
 from .kiln_car_intake import KilnSampleRaw
 from .kiln_ckpt_ledger import (
+    EpochFenceError,
     IdempotencyPayloadConflictError,
     LedgerNotFoundError,
     OptimisticGenerationConflictError,
+    RuleVersionFenceError,
 )
 from .pipeline import ZishaKilnPipeline
+from .rule_switch_arbiter import RuleSwitchRejectedError, UnknownRuleVersionError
 
 HandlerFn = Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
 
@@ -30,6 +33,8 @@ class KilnHttpApp:
             ("GET", "/api/v1/ledger/state"): self._handle_ledger_state,
             ("POST", "/api/v1/ledger/rollback"): self._handle_ledger_rollback,
             ("POST", "/api/v1/parity/check"): self._handle_parity_check,
+            ("POST", "/api/v1/rules/switch/evaluate"): self._handle_rule_switch_evaluate,
+            ("POST", "/api/v1/rules/switch"): self._handle_rule_switch,
         }
 
     @property
@@ -60,9 +65,12 @@ class KilnHttpApp:
         except (
             OptimisticGenerationConflictError,
             IdempotencyPayloadConflictError,
+            EpochFenceError,
+            RuleVersionFenceError,
+            RuleSwitchRejectedError,
         ) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "detail": str(exc)}
-        except LedgerNotFoundError as exc:
+        except (LedgerNotFoundError, UnknownRuleVersionError) as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "detail": str(exc)}
         except (ValueError, KeyError, TypeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "detail": str(exc)}
@@ -121,6 +129,40 @@ class KilnHttpApp:
             expected_generation=int(payload["expected_generation"]),
         )
         return int(HTTPStatus.OK), result
+
+    def _handle_rule_switch_evaluate(
+        self, payload: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        """Return the system arbiter verdict without mutating the ledger."""
+        target = str(payload.get("target_rule_version", "")).strip()
+        if not target:
+            raise ValueError("Missing required field 'target_rule_version'")
+        decision = self._pipeline.evaluate_rule_switch(target)
+        return int(HTTPStatus.OK), decision.to_dict()
+
+    def _handle_rule_switch(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Execute a system-decided rule cutover and echo the reason in the receipt."""
+        target = str(payload.get("target_rule_version", "")).strip()
+        if not target:
+            raise ValueError("Missing required field 'target_rule_version'")
+        if "expected_generation" not in payload:
+            raise ValueError("Missing required field 'expected_generation'")
+        force = bool(payload.get("force", False))
+        record = self._pipeline.switch_rule_version(
+            target_rule_version=target,
+            expected_generation=int(payload["expected_generation"]),
+            force=force,
+        )
+        body = {
+            "from_generation": record.from_generation,
+            "to_generation": record.to_generation,
+            "from_rule_version": record.from_rule_version,
+            "to_rule_version": record.to_rule_version,
+            "epoch": record.epoch,
+            "fenced_commits": record.fenced_commits,
+            "decision": record.decision.to_dict(),
+        }
+        return int(HTTPStatus.OK), body
 
     def _handle_parity_check(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Run six-mode numerical parity check on provided or synthetic samples."""

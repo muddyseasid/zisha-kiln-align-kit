@@ -2,6 +2,7 @@
 
 from .contracts import (
     CommitReceipt,
+    EpochFenceError,
     IdempotencyPayloadConflictError,
     LedgerGenerationRecord,
     LedgerNotFoundError,
@@ -9,11 +10,13 @@ from .contracts import (
     OptimisticGenerationConflictError,
     RetractionEntry,
     RollbackRecord,
+    RuleVersionFenceError,
 )
 from .service import KilnCkptLedgerService
 
 __all__ = [
     "CommitReceipt",
+    "EpochFenceError",
     "IdempotencyPayloadConflictError",
     "KilnCkptLedgerService",
     "LedgerGenerationRecord",
@@ -22,4 +25,5 @@ __all__ = [
     "OptimisticGenerationConflictError",
     "RetractionEntry",
     "RollbackRecord",
+    "RuleVersionFenceError",
 ]

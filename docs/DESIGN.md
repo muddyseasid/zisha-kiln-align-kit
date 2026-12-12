@@ -15,9 +15,14 @@ kiln_car_intake
    │               └── firing_grad_step
    │                       ├── warp_drift_gate
    │                       └── kiln_ckpt_ledger
+   ├── rule_switch_arbiter
    └───────────────────────────────────────┴── firing_parity_probe
                                                        └── pipeline / http_api / cli
 ```
+
+`rule_switch_arbiter` is a leaf subpackage depending only on its own immutable
+contracts; it never imports mutable module services, so the arbitration graph
+cannot introduce a cycle.
 
 Cross-module references are restricted to public package exports (`__init__.py`), immutable dataclasses (`contracts.py`), and service interfaces (`service.py`). No cyclic imports exist.
 
@@ -41,17 +46,29 @@ Shard warp residuals are weighted by confidence logits using a max-shifted expon
 ### 3.6 Transactional SQLite WAL Ledger (`kiln_ckpt_ledger`)
 State transitions execute inside `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode=WAL`:
 - `kiln_generations`: immutable generation snapshots (weights, bias, scaler moments, warp score, rule version).
-- `firing_commits`: idempotent batch registry keyed by `batch_key` with `payload_hash` conflict detection.
+- `firing_commits`: idempotent batch registry keyed by `batch_key` with `payload_hash` conflict detection and a backfilled `rule_version` column.
 - `retracted_cars`: audit log of late kiln-car retractions bound to active generations.
-- `ledger_head`: singleton row tracking `(active_generation, epoch, rule_version)` for optimistic concurrency.
+- `ledger_head`: singleton row tracking `(active_generation, epoch, rule_version)` for optimistic, epoch, and rule-version concurrency fences.
 
-## 4. Cross-Module Rollback Propagation
+### 3.7 Versioned Rule Profiles and System-Driven Cutover (`rule_switch_arbiter`)
+Each quality-control rule version is an immutable `RuleProfile` carrying the shrinkage target calibration factor, drift-gate thresholds, gate temperature, and the temperature-critical window. The pipeline applies the target calibration after normalization, so v1 and v2 produce genuinely different shrinkage and weight results while sharing the same deterministic `Decimal(34)` arithmetic; all downstream modules are re-bound to the same rule version, eliminating dual shrinkage outputs for one kiln cycle.
 
-`ZishaKilnPipeline.rollback_version` coordinates rollback atomically:
-1. Executes `kiln_ckpt_ledger.rollback_to_generation`, fencing superseded generations and commits.
-2. Resets `clay_shrink_scale` active generation and rule version.
-3. Restores `firing_grad_step` snapshot weights and discards all uncommitted staged gradients.
-4. Re-binds `warp_drift_gate` policy to the restored generation and rule version.
+The `RuleSwitchArbiter` decides *when* a cutover is safe rather than trusting a manual fast switch:
+1. Unknown or already-active target versions are rejected with a reason code.
+2. An in-flight cycle with a peak temperature inside the target profile's critical window (`center ± margin`) defers the switch with `temperature_critical_in_flight`, avoiding misjudgement near the vitrification point without waiting for every tail car.
+3. Any other unresolved in-flight cycle defers with `in_flight_cycles_unsettled`.
+4. A fully quiescent kiln is approved immediately (`quiescent_window_clear`) so production scheduling is not blocked.
+Every verdict is returned to the caller (CLI/HTTP receipt) with both a machine code and a human-readable Chinese explanation.
+
+## 4. Cross-Module Rollback and Cutover Propagation
+
+`ZishaKilnPipeline.rollback_version` and `ZishaKilnPipeline.switch_rule_version` coordinate state changes atomically under the pipeline lock:
+1. Execute `kiln_ckpt_ledger.rollback_to_generation` or `cutover_to_rule_version`, fencing superseded generations and commits and bumping `epoch`.
+2. Reset `clay_shrink_scale` active generation and rule version.
+3. Restore `firing_grad_step` snapshot weights and discard all uncommitted staged gradients.
+4. Re-bind `warp_drift_gate` policy to the restored generation and rule version.
+
+Because the epoch advances on both paths, an in-flight cycle that pinned the pre-operation epoch is rejected by `EpochFenceError` at commit time; a rule mismatch is independently rejected by `RuleVersionFenceError`. On the first activation of a rule version, the ledger mints an anchor generation inheriting current weights and scaler moments but bound to the new rule.
 
 ## 5. Phase-2 Evolution Hooks
 

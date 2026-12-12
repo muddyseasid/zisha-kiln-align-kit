@@ -13,6 +13,7 @@ from typing import Iterator
 
 from .contracts import (
     CommitReceipt,
+    EpochFenceError,
     IdempotencyPayloadConflictError,
     LedgerGenerationRecord,
     LedgerNotFoundError,
@@ -20,11 +21,12 @@ from .contracts import (
     OptimisticGenerationConflictError,
     RetractionEntry,
     RollbackRecord,
+    RuleVersionFenceError,
 )
 
 _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS kiln_generations (generation INTEGER PRIMARY KEY, rule_version TEXT NOT NULL, weights_json TEXT NOT NULL, bias TEXT NOT NULL, step_index INTEGER NOT NULL, scaler_json TEXT NOT NULL, warp_score TEXT NOT NULL, parent_generation INTEGER NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_ts INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS firing_commits (batch_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, payload_hash TEXT NOT NULL, status TEXT NOT NULL, sample_count INTEGER NOT NULL, created_ts INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS firing_commits (batch_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, payload_hash TEXT NOT NULL, status TEXT NOT NULL, sample_count INTEGER NOT NULL, rule_version TEXT NOT NULL DEFAULT 'kiln-rule-v1', created_ts INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS retracted_cars (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, kiln_car_id TEXT NOT NULL, generation INTEGER NOT NULL, reason TEXT NOT NULL, created_ts INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS ledger_head (singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1), active_generation INTEGER NOT NULL, epoch INTEGER NOT NULL, rule_version TEXT NOT NULL)",
 )
@@ -75,7 +77,26 @@ class KilnCkptLedgerService:
         with self._write_tx():
             for stmt in _SCHEMA_SQL:
                 self._conn.execute(stmt)
+            self._migrate_legacy_commit_rule_version()
         return mode
+
+    def _migrate_legacy_commit_rule_version(self) -> None:
+        """Backfill rule_version on pre-upgrade ledgers that lack the column."""
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(firing_commits)").fetchall()
+        }
+        if "rule_version" in cols:
+            return
+        self._conn.execute(
+            "ALTER TABLE firing_commits ADD COLUMN rule_version TEXT NOT NULL DEFAULT 'kiln-rule-v1'"
+        )
+        self._conn.execute(
+            "UPDATE firing_commits SET rule_version = ("
+            "SELECT g.rule_version FROM kiln_generations g "
+            "WHERE g.generation = firing_commits.generation) "
+            "WHERE rule_version IS NULL OR rule_version = ''"
+        )
 
     def _ensure_genesis(self, genesis: LedgerGenerationRecord | None) -> None:
         seed = genesis or LedgerGenerationRecord(
@@ -139,33 +160,69 @@ class KilnCkptLedgerService:
             return CommitReceipt(
                 str(row["batch_key"]), int(row["generation"]), epoch,
                 str(row["payload_hash"]), str(row["status"]), int(row["sample_count"]),
+                str(row["rule_version"]),
             )
 
     def commit_generation(
-        self, batch_key: str, payload_hash: str, expected_generation: int, record: LedgerGenerationRecord, sample_count: int
+        self,
+        batch_key: str,
+        payload_hash: str,
+        expected_generation: int,
+        record: LedgerGenerationRecord,
+        sample_count: int,
+        expected_epoch: int | None = None,
+        expected_rule_version: str | None = None,
     ) -> CommitReceipt:
-        """Atomically persist a generation with idempotency and optimistic locking."""
+        """Atomically persist a generation with idempotency, epoch, and rule fencing.
+
+        The epoch fence rejects any in-flight result computed before a rollback or
+        rule cutover (both of which bump the epoch), and the rule-version fence
+        guarantees that quality control and weight bookkeeping post under one rule.
+        """
         with self._write_tx():
-            active_gen, epoch, _ = self._read_head()
+            active_gen, epoch, active_rule = self._read_head()
             existing = self._conn.execute("SELECT * FROM firing_commits WHERE batch_key = ?", (batch_key,)).fetchone()
             if existing is not None:
                 if str(existing["payload_hash"]) == payload_hash:
-                    return CommitReceipt(batch_key, int(existing["generation"]), epoch, payload_hash, "idempotent_replay", int(existing["sample_count"]))
+                    return CommitReceipt(
+                        batch_key, int(existing["generation"]), epoch, payload_hash,
+                        "idempotent_replay", int(existing["sample_count"]),
+                        str(existing["rule_version"]),
+                    )
                 raise IdempotencyPayloadConflictError(f"Batch key '{batch_key}' committed with conflicting payload hash")
+            if expected_epoch is not None and expected_epoch != epoch:
+                raise EpochFenceError(
+                    f"Epoch fence rejected commit for '{batch_key}': "
+                    f"request pinned epoch {expected_epoch}, head epoch {epoch}; "
+                    "an in-flight result computed before a rollback/cutover cannot be posted"
+                )
+            if expected_rule_version is not None and expected_rule_version != active_rule:
+                raise RuleVersionFenceError(
+                    f"Rule-version fence rejected commit for '{batch_key}': "
+                    f"computed under '{expected_rule_version}', head runs '{active_rule}'"
+                )
+            if record.rule_version != active_rule:
+                raise RuleVersionFenceError(
+                    f"Rule-version fence rejected commit for '{batch_key}': "
+                    f"record rule '{record.rule_version}' diverges from head rule '{active_rule}'"
+                )
             if active_gen != expected_generation:
                 raise OptimisticGenerationConflictError(f"Expected generation {expected_generation}, active {active_gen}")
 
             next_epoch = epoch + 1
             self._insert_generation_row(record)
             self._conn.execute(
-                "INSERT INTO firing_commits (batch_key, generation, payload_hash, status, sample_count, created_ts) VALUES (?, ?, ?, 'committed', ?, ?)",
-                (batch_key, record.generation, payload_hash, sample_count, record.created_ts),
+                "INSERT INTO firing_commits (batch_key, generation, payload_hash, status, sample_count, rule_version, created_ts) VALUES (?, ?, ?, 'committed', ?, ?, ?)",
+                (batch_key, record.generation, payload_hash, sample_count, record.rule_version, record.created_ts),
             )
             self._conn.execute(
                 "UPDATE ledger_head SET active_generation = ?, epoch = ?, rule_version = ? WHERE singleton_id = 1",
                 (record.generation, next_epoch, record.rule_version),
             )
-            return CommitReceipt(batch_key, record.generation, next_epoch, payload_hash, "committed", sample_count)
+            return CommitReceipt(
+                batch_key, record.generation, next_epoch, payload_hash,
+                "committed", sample_count, record.rule_version,
+            )
 
     def retract_kiln_car(
         self, kiln_car_id: str, expected_generation: int, reason: str = "late_car_inspection_retraction", created_ts: int | None = None
@@ -204,6 +261,87 @@ class KilnCkptLedgerService:
                 (restored.generation, next_epoch, restored.rule_version),
             )
             return RollbackRecord(active_gen, restored.generation, next_epoch, restored.rule_version, restored, max(0, cur.rowcount))
+
+    def cutover_to_rule_version(
+        self,
+        target_rule_version: str,
+        expected_generation: int,
+        expected_epoch: int | None = None,
+    ) -> RollbackRecord:
+        """Anchor the ledger head onto the latest generation of another rule version.
+
+        This reuses the rollback write path: it fences every commit newer than the
+        target anchor and bumps the epoch, so any in-flight result computed under
+        the previous rule is rejected by the epoch/rule fences rather than posted.
+        """
+        with self._write_tx():
+            active_gen, epoch, active_rule = self._read_head()
+            if active_gen != expected_generation:
+                raise OptimisticGenerationConflictError(
+                    f"Cutover expected generation {expected_generation}, active {active_gen}"
+                )
+            if expected_epoch is not None and expected_epoch != epoch:
+                raise EpochFenceError(
+                    f"Cutover epoch fence: pinned {expected_epoch}, head {epoch}"
+                )
+            if target_rule_version == active_rule:
+                raise RuleVersionFenceError(
+                    f"Rule version '{target_rule_version}' is already active"
+                )
+            target_row = self._conn.execute(
+                "SELECT * FROM kiln_generations WHERE rule_version = ? AND is_active = 1 "
+                "ORDER BY generation DESC LIMIT 1",
+                (target_rule_version,),
+            ).fetchone()
+            if target_row is None:
+                # First activation of this rule: mint an anchor generation that
+                # inherits current weights/scaler state but is bound to the new
+                # rule version, so quality control and weights share one rule.
+                anchor = self._row_to_record(
+                    self._conn.execute(
+                        "SELECT * FROM kiln_generations WHERE generation = ?",
+                        (active_gen,),
+                    ).fetchone()
+                )
+                anchor_generation = active_gen + 1
+                anchor_row = LedgerGenerationRecord(
+                    generation=anchor_generation,
+                    rule_version=target_rule_version,
+                    weights=anchor.weights,
+                    bias=anchor.bias,
+                    step_index=anchor.step_index,
+                    scaler_means=anchor.scaler_means,
+                    scaler_stds=anchor.scaler_stds,
+                    warp_score=anchor.warp_score,
+                    parent_generation=active_gen,
+                    created_ts=int(time.time()),
+                )
+                self._insert_generation_row(anchor_row)
+                target_row = self._conn.execute(
+                    "SELECT * FROM kiln_generations WHERE generation = ?",
+                    (anchor_generation,),
+                ).fetchone()
+
+            target_generation = int(target_row["generation"])
+            self._conn.execute(
+                "UPDATE kiln_generations SET is_active = CASE WHEN generation <= ? THEN 1 ELSE 0 END",
+                (target_generation,),
+            )
+            cur = self._conn.execute(
+                "UPDATE firing_commits SET status = 'rolled_back' "
+                "WHERE generation > ? AND status = 'committed'",
+                (target_generation,),
+            )
+            restored = self._row_to_record(target_row)
+            next_epoch = epoch + 1
+            self._conn.execute(
+                "UPDATE ledger_head SET active_generation = ?, epoch = ?, rule_version = ? WHERE singleton_id = 1",
+                (restored.generation, next_epoch, restored.rule_version),
+            )
+            return RollbackRecord(
+                active_gen, restored.generation, next_epoch, restored.rule_version,
+                restored, max(0, cur.rowcount),
+            )
 
     def get_state_view(self) -> LedgerStateView:
         """Return a consistent read view of the ledger head and active generation."""

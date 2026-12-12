@@ -16,11 +16,14 @@ from ..firing_grad_step.service import FiringGradStepService
 from ..kiln_car_intake.contracts import KilnSampleRaw
 from ..kiln_car_intake.service import KilnCarIntakeService
 from ..kiln_ckpt_ledger.contracts import (
+    EpochFenceError,
     IdempotencyPayloadConflictError,
     LedgerGenerationRecord,
     OptimisticGenerationConflictError,
+    RuleVersionFenceError,
 )
 from ..kiln_ckpt_ledger.service import KilnCkptLedgerService
+from ..rule_switch_arbiter import InFlightCycle, RuleSwitchArbiter
 from ..saggar_shard_fold.contracts import FoldLeaf
 from ..saggar_shard_fold.service import SaggarShardFoldService
 from ..warp_drift_gate.contracts import DriftGatePolicy
@@ -201,13 +204,74 @@ class FiringParityProbeService:
             dec_out = gate.evaluate_cycle(gate.compute_shard_metrics(norm_out, restored), 0, self._rule_version)
             quarantine_ok = "car-99" in dec_out.quarantined_cars
 
+            # Epoch fence: an in-flight result computed before a rollback must be rejected.
+            fresh = KilnCkptLedgerService(db_path=":memory:")
+            try:
+                pinned = fresh.commit_generation(
+                    "epoch-b1", "h-e1", 0,
+                    LedgerGenerationRecord(
+                        1, self._rule_version, restored.weights, restored.bias, 1,
+                        snap.means, snap.stds, Decimal("0.10"), 0, cutoff,
+                    ),
+                    len(norm),
+                )
+                fresh.rollback_to_generation(target_generation=0, expected_generation=1)
+                epoch_blocked = False
+                try:
+                    fresh.commit_generation(
+                        "in-flight-stale", "h-e2", 0,
+                        LedgerGenerationRecord(
+                            1, self._rule_version, restored.weights, restored.bias, 1,
+                            snap.means, snap.stds, Decimal("0.11"), 0, cutoff,
+                        ),
+                        3,
+                        expected_epoch=pinned.epoch,
+                        expected_rule_version=self._rule_version,
+                    )
+                except EpochFenceError:
+                    epoch_blocked = True
+
+                rule_blocked = False
+                try:
+                    fresh.commit_generation(
+                        "wrong-rule", "h-e3", 0,
+                        LedgerGenerationRecord(
+                            1, "kiln-rule-v2", restored.weights, restored.bias, 1,
+                            snap.means, snap.stds, Decimal("0.12"), 0, cutoff,
+                        ),
+                        3,
+                        expected_rule_version=self._rule_version,
+                    )
+                except RuleVersionFenceError:
+                    rule_blocked = True
+            finally:
+                fresh.close()
+            epoch_fence_ok = epoch_blocked and rule_blocked
+
+            # Arbiter: temperature-critical in-flight cycles force a deferred switch,
+            # while a quiescent kiln is approved immediately with an explicit reason.
+            arbiter = RuleSwitchArbiter()
+            deferred = arbiter.evaluate_switch(
+                "kiln-rule-v2", self._rule_version,
+                (InFlightCycle("crit-car", self._rule_version, 0, 1, (Decimal("1221.0"),)),),
+            )
+            approved = arbiter.evaluate_switch("kiln-rule-v2", self._rule_version, ())
+            arbiter_ok = (
+                deferred.action == "defer"
+                and deferred.reason_code == "temperature_critical_in_flight"
+                and approved.action == "switch_now"
+                and bool(approved.reason)
+            )
+
             all_ok = all([
                 parity.all_match, rollback_fenced, discarded == 1,
                 retraction_exact, idempotent_ok, conflict_rejected, quarantine_ok,
+                epoch_fence_ok, arbiter_ok,
             ])
             return FaultReplayReport(
                 parity.all_match, rollback_fenced, discarded, retraction_exact,
-                idempotent_ok, conflict_rejected, quarantine_ok, all_ok,
+                idempotent_ok, conflict_rejected, quarantine_ok,
+                epoch_fence_ok, arbiter_ok, all_ok,
             )
         finally:
             ledger.close()
